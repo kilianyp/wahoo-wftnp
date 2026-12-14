@@ -8,6 +8,7 @@ from typing import Any, Dict
 import voluptuous as vol
 
 from homeassistant import config_entries
+from homeassistant.components import zeroconf
 from homeassistant.helpers.service_info.zeroconf import ZeroconfServiceInfo
 from homeassistant.data_entry_flow import AbortFlow, FlowResult
 
@@ -185,7 +186,8 @@ class WahooKickrConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def _async_discover(self) -> None:
         self._discovered = {}
         try:
-            devices = await WFTNPClient.discover(timeout=2.0)
+            aio_zc = await zeroconf.async_get_async_instance(self.hass)
+            devices = await WFTNPClient.discover(aio_zc, timeout=2.0)
         except Exception as err:
             _LOGGER.warning("Discovery failed: %s", err)
             return

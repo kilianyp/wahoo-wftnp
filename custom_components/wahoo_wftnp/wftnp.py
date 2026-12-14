@@ -9,7 +9,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, Optional, Tuple
 
-from zeroconf import ServiceBrowser, ServiceListener, Zeroconf
+from zeroconf import ServiceStateChange, Zeroconf
+from zeroconf.asyncio import AsyncServiceBrowser, AsyncServiceInfo, AsyncZeroconf
 
 
 # ---------------------------
@@ -64,46 +65,6 @@ class DiscoveredDevice:
     properties: Dict[str, str]
 
 
-class _WahooTNPListener(ServiceListener):
-    def __init__(self) -> None:
-        self._found: asyncio.Queue[DiscoveredDevice] = asyncio.Queue()
-
-    def remove_service(self, zc: Zeroconf, type_: str, name: str) -> None:
-        pass
-
-    def add_service(self, zc: Zeroconf, type_: str, name: str) -> None:
-        info = zc.get_service_info(type_, name)
-        if not info:
-            return
-
-        props: Dict[str, str] = {}
-        for k, v in (info.properties or {}).items():
-            try:
-                ks = k.decode("utf-8", "ignore")
-            except Exception:
-                continue
-            try:
-                vs = v.decode("utf-8", "ignore")
-            except Exception:
-                vs = repr(v)
-            props[ks] = vs
-
-
-        dev = DiscoveredDevice(
-            name=name,
-            host=(info.server or "").rstrip("."),
-            port=info.port,
-            properties=props,
-        )
-        try:
-            self._found.put_nowait(dev)
-        except asyncio.QueueFull:
-            pass
-
-    def update_service(self, zc: Zeroconf, type_: str, name: str) -> None:
-        self.add_service(zc, type_, name)
-
-
 def clamp(x: float, lo: float, hi: float) -> float:
     return lo if x < lo else hi if x > hi else x
 
@@ -145,29 +106,56 @@ class WFTNPClient:
     # --------- discovery ----------
 
     @staticmethod
-    async def discover(timeout: float = 3.0) -> Dict[str, DiscoveredDevice]:
-        zc = Zeroconf()
-        listener = _WahooTNPListener()
-        stype = "_wahoo-fitness-tnp._tcp.local."
-        ServiceBrowser(zc, stype, listener)
-
+    async def discover(
+        aio_zc: AsyncZeroconf, timeout: float = 3.0
+    ) -> Dict[str, DiscoveredDevice]:
+        """Browse trainers without taking ownership of the Zeroconf instance."""
         found: Dict[str, DiscoveredDevice] = {}
+        pending: set[asyncio.Task[None]] = set()
 
-        async def drain() -> None:
-            while True:
-                dev = await listener._found.get()
-                found[dev.name] = dev
+        async def resolve(zc: Zeroconf, service_type: str, name: str) -> None:
+            info = AsyncServiceInfo(service_type, name)
+            if not await info.async_request(zc, timeout * 1000) or info.port is None:
+                return
+            props: Dict[str, str] = {}
+            for key, value in (info.properties or {}).items():
+                props[key.decode("utf-8", "ignore")] = (
+                    value.decode("utf-8", "ignore")
+                    if isinstance(value, bytes)
+                    else repr(value)
+                )
+            found[name] = DiscoveredDevice(
+                name=name,
+                host=(info.server or "").rstrip("."),
+                port=info.port,
+                properties=props,
+            )
 
-        drain_task = asyncio.create_task(drain())
-        try:
-            await asyncio.sleep(timeout)
-        finally:
-            drain_task.cancel()
+        async with asyncio.TaskGroup() as group:
+
+            def on_service_state_change(
+                zeroconf: Zeroconf,
+                service_type: str,
+                name: str,
+                state_change: ServiceStateChange,
+            ) -> None:
+                if state_change is ServiceStateChange.Removed:
+                    return
+                task = group.create_task(resolve(zeroconf, service_type, name))
+                pending.add(task)
+                task.add_done_callback(pending.discard)
+
+            browser = AsyncServiceBrowser(
+                aio_zc.zeroconf,
+                "_wahoo-fitness-tnp._tcp.local.",
+                handlers=[on_service_state_change],
+            )
             try:
-                await drain_task
-            except asyncio.CancelledError:
-                pass
-            zc.close()
+                await asyncio.sleep(timeout)
+            finally:
+                await browser.async_cancel()
+                for task in pending:
+                    task.cancel()
 
         return found
 

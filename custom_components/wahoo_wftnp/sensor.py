@@ -14,7 +14,6 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity import EntityCategory
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -70,27 +69,6 @@ async def async_setup_entry(
     async_add_entities,
 ) -> None:
     coordinator: WahooKickrCoordinator = hass.data[DOMAIN]["entries"][entry.entry_id]
-    entity_registry = er.async_get(hass)
-    device_slug = slugify(entry.title or entry.data.get(CONF_NAME) or "wahoo")
-
-    for description in SENSORS:
-        unique_id = f"{entry.entry_id}_{description.key}"
-        entity_id = entity_registry.async_get_entity_id("sensor", DOMAIN, unique_id)
-        if entity_id is None:
-            continue
-
-        desired_entity_id = f"sensor.{device_slug}_{description.object_id_suffix}"
-        if entity_id == desired_entity_id:
-            continue
-
-        try:
-            entity_registry.async_update_entity(
-                entity_id, new_entity_id=desired_entity_id
-            )
-        except ValueError:
-            # Leave the existing entity id unchanged if the target is taken.
-            continue
-
     async_add_entities(
         KickrSensor(coordinator, entry, description) for description in SENSORS
     )
