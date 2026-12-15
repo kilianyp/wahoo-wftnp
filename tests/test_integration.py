@@ -197,8 +197,10 @@ async def test_entity_name_uses_metric_and_friendly_name_uses_device(
     assert state.attributes.get("friendly_name") == "My Trainer Cadence"
 
 
-async def test_existing_short_entity_id_is_migrated_to_device_prefixed_id(
+@pytest.mark.parametrize("object_id", ["cadence", "my_training_cadence"])
+async def test_existing_sensor_entity_id_is_preserved_across_reload(
     hass: HomeAssistant,
+    object_id: str,
 ) -> None:
     entry = MockConfigEntry(
         domain=DOMAIN,
@@ -212,12 +214,15 @@ async def test_existing_short_entity_id_is_migrated_to_device_prefixed_id(
     entry.add_to_hass(hass)
 
     entity_reg = er.async_get(hass)
-    entity_reg.async_get_or_create(
+    entity = entity_reg.async_get_or_create(
         "sensor",
         DOMAIN,
         f"{entry.entry_id}_cadence_rpm",
         suggested_object_id="cadence",
         config_entry=entry,
+    )
+    entity_reg.async_update_entity(
+        entity.entity_id, new_entity_id=f"sensor.{object_id}"
     )
 
     with (
@@ -246,13 +251,18 @@ async def test_existing_short_entity_id_is_migrated_to_device_prefixed_id(
             new=AsyncMock(return_value=(None, None)),
         ),
     ):
-        assert await hass.config_entries.async_setup(entry.entry_id)
-        await hass.async_block_till_done()
-
-    migrated_entity_id = entity_reg.async_get_entity_id(
-        "sensor", DOMAIN, f"{entry.entry_id}_cadence_rpm"
-    )
-    assert migrated_entity_id == "sensor.kickr_core_cadence"
+        for _ in range(2):
+            assert await hass.config_entries.async_setup(entry.entry_id)
+            await hass.async_block_till_done()
+            assert (
+                entity_reg.async_get_entity_id(
+                    "sensor", DOMAIN, f"{entry.entry_id}_cadence_rpm"
+                )
+                == f"sensor.{object_id}"
+            )
+            assert hass.states.get(f"sensor.{object_id}") is not None
+            assert await hass.config_entries.async_unload(entry.entry_id)
+            await hass.async_block_till_done()
 
 
 async def test_services_call_client_methods(hass: HomeAssistant) -> None:
@@ -303,3 +313,30 @@ async def test_config_entry_state(hass: HomeAssistant) -> None:
     await hass.async_block_till_done()
 
     assert entry.state == ConfigEntryState.NOT_LOADED
+
+
+async def test_saving_options_reloads_coordinator_with_new_settings(
+    hass: HomeAssistant,
+) -> None:
+    entry = await _setup_entry(hass)
+    coordinator = hass.data[DOMAIN]["entries"][entry.entry_id]
+    options = {"sleep_timeout": 20, "last_seen_interval": 120, "update_throttle": 2}
+
+    with (
+        patch.object(type(coordinator), "async_setup", new=AsyncMock()),
+        patch.object(
+            type(coordinator), "_async_update_data", new=AsyncMock(return_value={})
+        ),
+    ):
+        result = await hass.config_entries.options.async_init(entry.entry_id)
+        result = await hass.config_entries.options.async_configure(
+            result["flow_id"], options
+        )
+        await hass.async_block_till_done()
+
+    assert entry.options == options
+    reloaded = hass.data[DOMAIN]["entries"][entry.entry_id]
+    assert reloaded is not coordinator
+    assert reloaded._sleep_timeout == 20
+    assert reloaded._last_seen_interval == 120
+    assert reloaded._update_throttle == 2

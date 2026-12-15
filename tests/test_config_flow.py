@@ -21,6 +21,7 @@ from custom_components.wahoo_wftnp.const import (
     CONF_PORT,
     DOMAIN,
 )
+from custom_components.wahoo_wftnp.wftnp import DiscoveredDevice
 
 pytestmark = pytest.mark.asyncio
 
@@ -101,6 +102,61 @@ async def test_zeroconf_adopts_legacy_host_based_entry(
     assert entry.unique_id == SERVICE_NAME
     assert entry.data[CONF_HOST] == IP
     assert entry.data[CONF_HOSTNAME] == HOSTNAME
+
+
+async def test_device_picker_uses_shared_discovery_and_filters_configured_trainers(
+    hass: HomeAssistant, mock_async_zeroconf
+) -> None:
+    configured_name = "Configured trainer._wahoo-fitness-tnp._tcp.local."
+    MockConfigEntry(
+        domain=DOMAIN,
+        unique_id=configured_name,
+        data={CONF_HOST: "configured.local", CONF_PORT: 5555},
+    ).add_to_hass(hass)
+    devices = {
+        SERVICE_NAME: DiscoveredDevice(SERVICE_NAME, "kickr.local", 36866, {}),
+        configured_name: DiscoveredDevice(
+            configured_name, "configured.local", 5555, {}
+        ),
+    }
+    with patch(
+        "custom_components.wahoo_wftnp.config_flow.WFTNPClient.discover",
+        return_value=devices,
+    ) as discover:
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}
+        )
+
+    discover.assert_awaited_once_with(mock_async_zeroconf, timeout=2.0)
+    assert result["step_id"] == "user"
+    assert next(iter(result["data_schema"].schema.values())).container == {
+        SERVICE_NAME: "KICKR CORE 4337",
+        "manual": "Manual setup",
+    }
+
+    result = await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"device": SERVICE_NAME}
+    )
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+    assert result["result"].unique_id == SERVICE_NAME
+    assert result["data"] == {
+        CONF_NAME: "KICKR CORE 4337",
+        CONF_HOST: "kickr.local",
+        CONF_PORT: 36866,
+    }
+    mock_async_zeroconf.async_close.assert_not_called()
+
+
+async def test_discovery_failure_offers_manual_setup(hass: HomeAssistant) -> None:
+    with patch(
+        "custom_components.wahoo_wftnp.config_flow.WFTNPClient.discover",
+        side_effect=RuntimeError("Discovery unavailable"),
+    ):
+        result = await hass.config_entries.flow.async_init(
+            DOMAIN, context={"source": config_entries.SOURCE_USER}
+        )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "manual"
 
 
 async def test_zeroconf_updates_host_of_configured_entry(hass: HomeAssistant) -> None:
